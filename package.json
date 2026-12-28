@@ -1,0 +1,35 @@
+{
+  "name": "mcp-slimmer",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "test": "node --test test/*.mjs",
+    "check": "npm run build && wrangler types && tsc --noEmit && svelte-check --tsconfig web/tsconfig.json && npm test && wrangler deploy --dry-run",
+    "predev": "npm run build",
+    "test:live": "node live.mjs",
+    "eval": "node eval.mjs",
+    "eval:models": "node eval.mjs --models",
+    "eval:openai": "node eval.mjs --models --api=openai",
+    "eval:responses": "node eval.mjs --models --api=responses",
+    "test:browser": "node browser.mjs",
+    "build": "vite build"
+  },
+  "devDependencies": {
+    "@sveltejs/ts-content-mapper": "^0.2.2",
+    "@sveltejs/vite-plugin-svelte": "^7.4.0",
+    "@tailwindcss/vite": "~4.3.5",
+    "playwright-core": "^1.66.1",
+    "svelte-check": "^4.8.2",
+    "tailwindcss": "~4.3.5",
+    "typescript": "^7.1.2",
+    "vite": "^8.4.6",
+    "wrangler": "^4.177.0"
+  },
+  "dependencies": {
+    "@fontsource-variable/inter": "^6.0.1",
+    "bits-ui": "^2.24.3",
+    "remixicon": "^4.9.1",
+    "svelte": "^5.63.0"
+  }
+}

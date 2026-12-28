@@ -1,0 +1,49 @@
+@font-face {
+  font-family: "remixicon";
+  src: url("remixicon/fonts/remixicon.woff2") format("woff2");
+  font-style: normal;
+  font-weight: normal;
+  font-display: block;
+}
+
+[class^="ri-"],
+[class*=" ri-"] {
+  font-family: "remixicon" !important;
+  font-style: normal;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+.ri-arrow-down-s-line::before {
+  content: "\ea4e";
+}
+.ri-arrow-right-line::before {
+  content: "\ea6c";
+}
+.ri-check-line::before {
+  content: "\eb7b";
+}
+.ri-close-circle-line::before {
+  content: "\eb97";
+}
+.ri-file-copy-line::before {
+  content: "\ecd5";
+}
+.ri-filter-3-line::before {
+  content: "\ed25";
+}
+.ri-global-line::before {
+  content: "\edcf";
+}
+.ri-link-m::before {
+  content: "\eeaf";
+}
+.ri-loader-4-line::before {
+  content: "\eec6";
+}
+.ri-refresh-line::before {
+  content: "\f064";
+}
+.ri-search-line::before {
+  content: "\f0d1";
+}
