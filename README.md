@@ -2,6 +2,8 @@
 
 MCP Slimmer is a stateless output firewall for Streamable HTTP MCP servers. It trims large tool results before they reach an agent harness. Request and response bodies are processed in memory and are not retained.
 
+To turn an MCP tool catalog into a runnable agent skill with on-demand references, use [mcp2skills](https://github.com/CODE-A-DUCK/mcp2skills).
+
 [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/CODE-A-DUCK/MCP-Slimmer)
 
 ### Live schema samples
