@@ -1,6 +1,6 @@
 # MCP Slimmer
 
-MCP Slimmer is a stateless output firewall for Streamable HTTP MCP servers. It trims large tool results before they reach an agent harness. Request and response bodies are processed in memory and are not retained.
+MCP Slimmer is a stateless output firewall for Streamable HTTP MCP servers. It bounds tool results for HTTP clients, including hosted agents without shell or filesystem access. Request and response bodies are processed in memory and are not retained.
 
 To turn an MCP tool catalog into a runnable agent skill with on-demand references, use [mcp2skills](https://github.com/CODE-A-DUCK/mcp2skills).
 
@@ -21,11 +21,35 @@ Measured through the local proxy by `npm run test:live`. Values are exact serial
 
 The catalog also includes Stremit Research, Finance & Macro, News & Trends, Media & Culture, Geo & Places, Imagine, Twilio Docs, and String Web Access. Each additional endpoint returned a successful real `tools/call` through the local firewall. These endpoints are checked for actual availability separately from the schema byte samples above.
 
-## Try it
+## Deployment modes
 
-The hosted endpoint exposes the public MCP servers listed in [`servers.js`](./servers.js). Its allowlist is an intentional SSRF boundary. To add a public upstream to a self-hosted deployment, add it to `servers.js`; the UI and proxy routes use the same catalog.
+| Setting | Public (default) | Self-hosted |
+| --- | --- | --- |
+| Destination | HTTPS servers in [servers.js](./servers.js) | One operator-configured HTTPS URL |
+| Authorization | Rejected | Bearer only when explicitly enabled |
+| Upstream response limit | 48 KiB | 1 MiB by default, configurable up to 8 MiB |
+| Output presets | 4, 16, 32 KiB | 4, 16, 32 KiB |
 
-Create an endpoint in the UI, then add its URL to a harness that supports Streamable HTTP. The URL encodes the selected public server and tools; it is not signed or private. Anyone can change its settings or call the selected tools. The proxy only accepts the public servers in [`servers.js`](./servers.js), and rejects `Authorization`, `Cookie`, `Proxy-Authorization`, `X-API-Key`, and `X-Auth-Token` before contacting an upstream. Those request headers still reach Cloudflare and the Worker process first; this rejection does not prove an operator cannot inspect them. Local and hosted deployments both reject credentials. For authenticated tools, connect your client directly to the upstream server.
+The [public demo](https://mcp-slimmer.codeaduck.uk/) needs no configuration. Running locally also defaults to public mode. Never send private credentials to the demo.
+
+For self-hosting, use a separate Worker under your control. Set the following variables in its Wrangler `vars` object, or in a local ignored `.dev.vars` file using the syntax below:
+
+```dotenv
+SELF_HOSTED=true
+UPSTREAM_URL=https://mcp.internal.example/mcp
+FORWARD_AUTH=true
+MAX_UPSTREAM_BYTES=1048576
+```
+
+Use an upstream reachable from the Worker. Private network connectivity and access controls on the Worker must be configured separately. The URL must have no userinfo or fragment. Redirects are never followed. The byte limit counts the entire response including JSON-RPC and SSE framing. Set a positive integer, at most 8388608. Public mode ignores overrides.
+
+Connect directly to `/firewall/self/balanced/mcp`, replacing `balanced` with `strict` or `relaxed` as needed. In self-hosted mode public provider routes are disabled. The setup UI uses the fixed destination. For API setup, omit `url` or use `"url":"self"` in `/api/inspect` and `/api/create`. Endpoint URLs contain the alias, tool names and settings, never the configured destination or authorization header.
+
+Bearer forwarding defaults to off. When enabled, the caller supplies `Authorization: Bearer <token>` on each request. The UI can send a token for inspection and setup. Configure the MCP client separately. No OAuth flow or token storage is provided. The upstream must enforce permissions. Cookie, Proxy-Authorization, X-API-Key and X-Auth-Token are rejected in both modes.
+
+### Client setup
+
+Create an endpoint in the UI and add it to a Streamable HTTP client. The URL is unsigned and editable. Tool selection and projection do not enforce access control.
 
 ```json
 {
@@ -52,9 +76,9 @@ The UI offers `Off`, `4 KiB`, `16 KiB`, and `32 KiB`. Named routes offer these f
 
 Result limits apply to the serialized tool result, including the trim receipt, and exclude the JSON-RPC envelope. `Off` disables result reduction; it does not disable the separate upstream wire limit.
 
-The upstream wire limit is 256 KiB, including the JSON-RPC envelope and SSE framing. On an oversized `tools/call` response, the Worker cancels the upstream stream and returns HTTP 200 with a valid JSON-RPC result containing `isError: true` and a short instruction to narrow the query, following the [MCP tool result error shape](https://modelcontextprotocol.io/specification/2025-11-25/server/tools). Oversized inbound requests still return HTTP 413. The 256 KiB ceiling applies to every mode, including `Off`.
+The public upstream wire limit is 48 KiB, including the JSON-RPC envelope and SSE framing. On an oversized `tools/call` response, the Worker cancels the upstream stream and returns HTTP 200 with a valid JSON-RPC result containing `isError: true` and a short instruction to narrow the query, following the [MCP tool result error shape](https://modelcontextprotocol.io/specification/2025-11-25/server/tools). Oversized inbound requests still return HTTP 413. The configured ceiling applies to every mode, including `Off`.
 
-JSON and SSE tool results are matched by JSON-RPC ID. Non-tool SSE responses are read as finite responses and remain subject to the 256 KiB cap and 15-second upstream timeout. Session headers are unsupported: incoming `Mcp-Session-Id` headers are rejected, and an upstream response containing one is rejected.
+JSON and SSE tool results are matched by JSON-RPC ID. Non-tool SSE responses are read as finite responses and remain subject to the configured cap and 15-second upstream timeout. Session headers are unsupported: incoming `Mcp-Session-Id` headers are rejected, and an upstream response containing one is rejected.
 
 The transformation is deterministic. Kept fields come from the matched upstream result; the Worker adds only fixed receipt, summary, and error text. Upstream tool text is still untrusted content and may itself contain instruction-like text.
 
@@ -62,11 +86,11 @@ Optional JSON paths use dot notation, for example `rows.title`. Paths automatica
 
 Compaction preserves nulls, empty collections and field names such as `coordinates` in retained records. Sampling can still omit records and deeply nested data. A notice identifies omitted non-text blocks, including images.
 
-Requests with an `Origin` header must use the same origin as the Worker. Cross-origin browser harnesses are not supported. Upstream URLs must match the HTTPS allowlist in `servers.js`.
+Requests with an `Origin` header must use the same origin as the Worker. Cross-origin browser harnesses are not supported. The deployment determines which upstream URLs are allowed.
 
 ## Edge measurements
 
-These are recorded HTTPS runs through Workers Free using large synthetic JSON and SSE fixtures. They are observations from the CSV files in this repository, not estimates. A missing CPU value means Cloudflare did not report a CPU reading for that request; missing values are excluded, never counted as zero. These measurements predate the 256 KiB limit and the changes to field preservation. The HTTP 200 `isError` overflow response was added after these CPU sweeps and is covered by unit and local live tests, not by a new edge CPU sweep.
+These are recorded HTTPS runs through Workers Free using large synthetic JSON and SSE fixtures. They are observations from the CSV files in this repository, not estimates. A missing CPU value means Cloudflare did not report a CPU reading for that request; missing values are excluded, never counted as zero. These measurements predate the changes to field preservation. The HTTP 200 `isError` overflow response was added after these CPU sweeps and is covered by unit and local live tests, not by a new edge CPU sweep.
 
 | Input size | Responses | CPU readings | Highest reported CPU |
 | ---: | ---: | ---: | ---: |
@@ -75,7 +99,7 @@ These are recorded HTTPS runs through Workers Free using large synthetic JSON an
 | 512 KiB sweep, JSON and SSE | 16/16 valid | 10 | 27 ms |
 | About 1 MiB optimized fixtures, JSON and SSE | 81/81 valid | 23 | 29 ms |
 
-The previous 48 KiB boundary stayed below 10 ms in every reported CPU reading. Larger inputs exceeded 10 ms in some runs. Check CPU headroom before deploying the higher limit to Workers Free. See [`edge-cpu-upstream-limit.csv`](./edge-cpu-upstream-limit.csv) and [`edge-cpu-benchmark-optimized.csv`](./edge-cpu-benchmark-optimized.csv) for the per-request records. Local `bench.mjs` timings are not edge CPU measurements.
+The previous 48 KiB boundary stayed below 10 ms in every reported CPU reading. Larger inputs exceeded 10 ms in some runs. Check CPU headroom before increasing the self-hosted limit to Workers Free. See [`edge-cpu-upstream-limit.csv`](./edge-cpu-upstream-limit.csv) and [`edge-cpu-benchmark-optimized.csv`](./edge-cpu-benchmark-optimized.csv) for the per-request records. Local `bench.mjs` timings are not edge CPU measurements.
 
 Cloudflare documents a 10 ms CPU limit per invocation for the Workers Free plan. The actual limit and other plan quotas can change; check the current [Workers limits](https://developers.cloudflare.com/workers/platform/limits/) before deployment.
 

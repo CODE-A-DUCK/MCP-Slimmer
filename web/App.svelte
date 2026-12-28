@@ -16,9 +16,9 @@
     description?: string;
     annotations?: { destructiveHint?: boolean };
   };
-  const visibleLimits = outputLimits.filter(
-    (size) => size * 1024 < upstreamBodyLimit,
-  );
+  const visibleLimits = outputLimits;
+  let policy = $state({ self: false, forwardAuth: false, max: upstreamBodyLimit });
+  let token = $state("");
   const hints = [
     "Selected tools only.",
     "Drops examples. Descriptions up to 360 characters.",
@@ -40,7 +40,7 @@
   let endpoint = $state("");
   let prompt = $derived(`Add remote MCP server "slimmer" to the current harness.
 Transport: Streamable HTTP
-URL: ${endpoint}
+URL: ${endpoint}${policy.forwardAuth ? "\nConfigure the upstream Bearer token separately in your client." : ""}
 
 Keep existing MCP servers and verify the connection. If you can't edit setup, return the exact config and file path.`);
   let status = $state("");
@@ -104,8 +104,12 @@ Keep existing MCP servers and verify the connection. If you can't edit setup, re
       const response = await fetch("/api/" + action, {
         signal,
         method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ url, names, mode, limitKiB, paths }),
+        credentials: "omit",
+        headers: {
+          "Content-Type": "application/json",
+          ...(policy.forwardAuth && token ? { Authorization: "Bearer " + token } : {}),
+        },
+        body: JSON.stringify({ url: policy.self ? "self" : url, names, mode, limitKiB, paths }),
       });
       const data = await response.json();
       if (signal.aborted) return;
@@ -131,6 +135,12 @@ Keep existing MCP servers and verify the connection. If you can't edit setup, re
     }
   }
   onMount(() => {
+    fetch("/api/config", { credentials: "omit" })
+      .then(async r => {
+        if (!r.ok) throw Error();
+        policy = await r.json();
+      })
+      .catch(() => showToast("Could not load server settings.", "error"));
     const combobox = document.querySelector<HTMLElement>("#server");
     if (!combobox) return;
     const updateActionHeight = () => {
@@ -169,6 +179,7 @@ Keep existing MCP servers and verify the connection. If you can't edit setup, re
     <div class="row">
       <Select.Root
         type="single"
+        disabled={policy.self}
         value={url}
         onValueChange={(v) => {
           if (v && v !== url) {
@@ -179,10 +190,10 @@ Keep existing MCP servers and verify the connection. If you can't edit setup, re
       >
         <Select.Trigger id="server">
           <span class="server-mark" aria-hidden="true">
-            <ProviderIcon src={provider?.favicon} />
+            <ProviderIcon src={policy.self ? undefined : provider?.favicon} />
           </span>
           <span class="server-copy">
-            {provider?.name}<small>{new URL(url).host}</small>
+            {policy.self ? "Self-hosted" : provider?.name}<small>{policy.self ? "Configured upstream" : new URL(url).host}</small>
           </span>
           <span class="server-chevron" aria-hidden="true">
             <i class="ri-arrow-down-s-line"></i>
@@ -222,6 +233,11 @@ Keep existing MCP servers and verify the connection. If you can't edit setup, re
         <i class="ri-search-line" aria-hidden="true"></i>Inspect tools
       </button>
     </div>
+    {#if policy.forwardAuth}
+      <label for="token">Bearer token (optional)</label>
+      <input id="token" type="password" autocomplete="off" bind:value={token} oninput={reset} />
+      <p>Used for inspection and setup only. Configure your MCP client separately.</p>
+    {/if}
   </form>
   <div
     id="status"
@@ -315,7 +331,7 @@ Keep existing MCP servers and verify the connection. If you can't edit setup, re
           {/each}
         </RadioGroup.Root>
         <p>
-          Upstream limit · {upstreamBodyLimit / 1024} KiB
+          Upstream limit · {policy.max / 1024} KiB
         </p>
         <label for="fields" class="block text-sm font-semibold">
           Keep JSON fields

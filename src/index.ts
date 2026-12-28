@@ -18,6 +18,14 @@ type Config = {
   paths?: string[];
 };
 type Id = string | number;
+type Env = {
+  LIMITER?: RateLimit;
+  SELF_HOSTED?: string | boolean;
+  UPSTREAM_URL?: string;
+  FORWARD_AUTH?: string | boolean;
+  MAX_UPSTREAM_BYTES?: string | number;
+};
+type Target = { url: string; max: number; auth: string | null };
 const version = "2025-11-25";
 const modernVersion = "2026-07-28";
 const serverInfo = { name: "mcp-slimmer", version: "1.0.0" };
@@ -108,7 +116,7 @@ async function read(input: Request | Response, max: number) {
   return (await readText(input, max)).text;
 }
 async function upstream(
-  url: string,
+  { url, max, auth }: Target,
   id: Id,
   method: string,
   params: object,
@@ -118,6 +126,7 @@ async function upstream(
     redirect: "manual",
     signal: AbortSignal.timeout(15000),
     headers: {
+      ...(auth ? { Authorization: auth } : {}),
       "Content-Type": "application/json",
       Accept: "application/json, text/event-stream",
       "MCP-Protocol-Version": version,
@@ -134,20 +143,20 @@ async function upstream(
       : "Upstream HTTP " + r.status,
     502,
   );
-  const { message: msg, wireBytes } = await upstreamMessage(r, id);
+  const { message: msg, wireBytes } = await upstreamMessage(r, id, max);
   if (msg.error) throw new Failure("Upstream RPC error", 502, -32000);
   check(record(msg.result), "Invalid upstream result", 502, -32000);
   return { result: msg.result, wireBytes };
 }
 
-async function upstreamMessage(response: Response, id: Id) {
+async function upstreamMessage(response: Response, id: Id, max: number) {
   const type = response.headers
     .get("content-type")
     ?.split(";")[0]
     ?.trim()
     .toLowerCase();
   if (type === "application/json") {
-    const { text, wireBytes } = await readText(response, upstreamBodyLimit);
+    const { text, wireBytes } = await readText(response, max);
     const message = JSON.parse(text);
     check(
       message?.jsonrpc === "2.0" && message.id === id,
@@ -162,7 +171,7 @@ async function upstreamMessage(response: Response, id: Id) {
   let data: string[] = [];
   let skipLF = false;
   const separator = /[\r\n]/g;
-  const found = await readBody(response, upstreamBodyLimit, (chunk, size) => {
+  const found = await readBody(response, max, (chunk, size) => {
     let start = 0;
     if (skipLF && chunk.length) {
       if (chunk.charCodeAt(0) === 10) start = 1;
@@ -200,13 +209,13 @@ async function upstreamMessage(response: Response, id: Id) {
   check(found, "Missing matching upstream response", 502, -32000);
   return found;
 }
-async function list(url: string, id: Id) {
+async function list(target: Target, id: Id) {
   let cursor: unknown;
   const tools: Tool[] = [];
   const seen = new Set<string>();
   for (let page = 0; page < 5; page++) {
     const { result } = await upstream(
-      url,
+      target,
       id,
       "tools/list",
       cursor ? { cursor } : {},
@@ -234,31 +243,29 @@ async function list(url: string, id: Id) {
 function encode(s: string) {
   return btoa(s).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
 }
-function allowed(url: string) {
-  check(
-    Object.values(servers).includes(url) && new URL(url).protocol === "https:",
-    "Choose a supported public endpoint",
-  );
+function settings(env: Env) {
+  const self = String(env.SELF_HOSTED) === "true";
+  const forwardAuth = self && String(env.FORWARD_AUTH) === "true";
+  const max = self ? Number(env.MAX_UPSTREAM_BYTES ?? 1048576) : upstreamBodyLimit;
+  check(Number.isSafeInteger(max) && max > 0 && max <= 8 * 1024 * 1024, "Invalid MAX_UPSTREAM_BYTES", 500);
+  return { self, forwardAuth, max };
 }
-const providers = Object.fromEntries(
-  providerCatalog.map(({ slug, url }) => [slug, url]),
-);
-const providerPattern = providerCatalog
-  .map(({ slug }) => slug.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
-  .join("|");
-const firewallRoute = new RegExp(
-  `^/firewall/(${providerPattern})/(strict|balanced|relaxed)/mcp$`,
-);
+const providers = new Map<string, string>([
+  ["self", "self"],
+  ...providerCatalog.map(({ slug, url }) => [slug, url] as const),
+]);
+const firewallRoute = /^\/firewall\/([\w-]+)\/(strict|balanced|relaxed)\/mcp$/;
 const presets = { strict: 4096, balanced: 16384, relaxed: 32768 };
 
 async function firewall(
   request: Request,
-  target: string,
+  { url, max, auth }: Target,
   limit: number,
   body: Record<string, unknown>,
   id: Id | null,
 ) {
   const headers = new Headers();
+  if (auth) headers.set("Authorization", auth);
   for (const name of [
     "Accept",
     "Content-Type",
@@ -270,7 +277,7 @@ async function firewall(
     if (value !== null) headers.set(name, value);
   }
   headers.set("Accept", "application/json, text/event-stream");
-  const upstream = await fetch(target, {
+  const upstream = await fetch(url, {
     method: "POST",
     headers,
     body: JSON.stringify(body),
@@ -295,7 +302,7 @@ async function firewall(
     body.method === "tools/call" &&
     id !== null
   ) {
-    const { message, wireBytes } = await upstreamMessage(upstream, id);
+    const { message, wireBytes } = await upstreamMessage(upstream, id, max);
     if (record(message.result))
       message.result = limitOutput(message.result, limit, wireBytes);
     return json(message, upstream.status);
@@ -320,7 +327,7 @@ async function firewall(
       : "text/plain; charset=utf-8",
   );
   return new Response(
-    upstream.body ? await read(upstream, upstreamBodyLimit) : null,
+    upstream.body ? await read(upstream, max) : null,
     {
       status: upstream.status,
       headers: responseHeaders,
@@ -336,13 +343,26 @@ const json = (body: unknown, status = 200) =>
     },
   });
 export default {
-  async fetch(req: Request, env: { LIMITER?: RateLimit }) {
+  async fetch(req: Request, env: Env) {
     const { pathname, origin } = new URL(req.url);
     const route = pathname.match(firewallRoute);
     const proxy = pathname.startsWith("/p/") || !!route;
     let id: Id | null = null;
     let toolCall = false;
     try {
+      const policy = settings(env);
+      if (pathname === "/api/config" && req.method === "GET") return json(policy);
+      const auth = req.headers.get("Authorization");
+      function target(key: string): Target {
+        if (!policy.self) {
+          check(Object.values(servers).includes(key) && key.startsWith("https://"), "Choose a supported public endpoint");
+          return { url: key, max: policy.max, auth: null };
+        }
+        check(key === "self", "Use the configured upstream");
+        const url = URL.parse(env.UPSTREAM_URL ?? "");
+        check(url && url.protocol === "https:" && !url.username && !url.password && !url.hash, "Invalid UPSTREAM_URL", 500);
+        return { url: url.href, max: policy.max, auth };
+      }
       check(
         proxy || ["/api/inspect", "/api/create"].includes(pathname),
         "Not found",
@@ -355,18 +375,13 @@ export default {
         403,
       );
       check(
-        !req.headers.has("Authorization"),
+        auth === null || (policy.forwardAuth && /^Bearer [^\s,]+$/i.test(auth)),
         "Authentication unsupported",
       );
       check(
-        !proxy ||
-          ![
-            "Cookie",
-            "Proxy-Authorization",
-            "X-API-Key",
-            "X-Auth-Token",
-          ].some((name) => req.headers.has(name)),
-        "Public MCP endpoints do not accept credentials",
+        !["Cookie", "Proxy-Authorization", "X-API-Key", "X-Auth-Token"]
+          .some(name => req.headers.has(name)),
+        "MCP endpoints do not accept credentials in these headers",
       );
       check(
         !req.headers.has("Mcp-Session-Id"),
@@ -398,6 +413,8 @@ export default {
       check(record(b), "Expected one object", 400, -32600);
       toolCall = b.method === "tools/call";
       if (route) {
+        const provider = providers.get(route[1]);
+        check(provider, "Not found", 404);
         check(
           b.jsonrpc === "2.0" && typeof b.method === "string",
           "Invalid RPC",
@@ -413,21 +430,18 @@ export default {
           -32600,
         );
         if (b.id !== undefined) id = b.id as Id;
-        const target = providers[route[1] as keyof typeof providers];
-        allowed(target);
         return await firewall(
           req,
-          target,
+          target(provider),
           presets[route[2] as keyof typeof presets],
           b,
           id,
         );
       }
       if (!proxy) {
-        check(typeof b.url === "string", "URL required");
-        const url = b.url;
-        allowed(url);
-        const tools = await list(url, 1);
+        const url = b.url ?? (policy.self ? "self" : undefined);
+        check(typeof url === "string", "URL required");
+        const tools = await list(target(url), 1);
         if (pathname === "/api/inspect") return json({ tools });
         const { names, mode, limitKiB, paths = [] } = b;
         check(
@@ -475,7 +489,7 @@ export default {
       }: Config = JSON.parse(
         atob(match[1].replaceAll("-", "+").replaceAll("_", "/")),
       );
-      allowed(url);
+      const destination = target(url);
       check(
         Array.isArray(names) &&
           names.length > 0 &&
@@ -591,7 +605,7 @@ export default {
           return reply({
             ...(modern ? { ttlMs: 0, cacheScope: "private" } : {}),
             tools: slim(
-              await list(url, id),
+              await list(destination, id),
               names,
               mode,
               limitKiB,
@@ -611,7 +625,7 @@ export default {
             "Invalid arguments",
             200,
           );
-          const { result, wireBytes } = await upstream(url, id, method, {
+          const { result, wireBytes } = await upstream(destination, id, method, {
             name: params.name,
             arguments: params.arguments ?? {},
           });

@@ -15,6 +15,8 @@ const tool = {
   },
 };
 const config = { url, names: ["search"], mode: "Compact" };
+const hosted = { SELF_HOSTED: "true", UPSTREAM_URL: "https://internal.example/mcp", FORWARD_AUTH: "true" };
+const bearer = { Authorization: "Bearer test-token" };
 test("projection keeps nested array fields and never restores excluded values", () => {
   const rows = [
     { title: "Hi", author: { name: "A", secret: true } },
@@ -89,9 +91,18 @@ test("large JSON and SSE results above 48 KiB reach the compactor", async () => 
     globalThis.fetch = async () => sse
       ? new Response("data: " + json + "\n\n", { headers: { "Content-Type": "text/event-stream" } })
       : Response.json(JSON.parse(json));
-    const preview = (await post("/firewall/cloudflare/strict/mcp", rpc("tools/call", { name: "search" }))).result;
+    const call = rpc("tools/call", { name: "search" });
+    const preview = (await post("/firewall/self/strict/mcp", call, {}, hosted)).result;
     assert.match(preview.content[0].text, /^start .* end$/s);
     assert.ok(Buffer.byteLength(JSON.stringify(preview)) <= 4096);
+    for (const [slug, bindings] of [
+      ["cloudflare", { MAX_UPSTREAM_BYTES: "1048576" }],
+      ["self", { ...hosted, MAX_UPSTREAM_BYTES: "65536" }],
+    ]) {
+      const { result } = await post("/firewall/" + slug + "/strict/mcp", call, {}, bindings);
+      assert.equal(result.isError, true);
+      assert.match(result.content[0].text, /byte limit/);
+    }
   }
 });
 
@@ -161,6 +172,50 @@ async function post(path, data, headers = {}, bindings = env) {
   );
   return { status: response.status, ...(await response.json()) };
 }
+test("only explicit self-hosting enables a fixed upstream and opt-in Bearer forwarding", async () => {
+  const seen = [];
+  globalThis.fetch = async (target, options) => {
+    const { id, method } = JSON.parse(options.body);
+    seen.push([target, method, new Headers(options.headers).get("Authorization"), options.redirect]);
+    const result = method === "tools/list" ? { tools: [tool] } : { content: [] };
+    return Response.json({ jsonrpc: "2.0", id, result });
+  };
+  const { endpoint } = await post("/api/create", { ...config, url: "self" }, bearer, hosted);
+  const decoded = Buffer.from(new URL(endpoint).pathname.split("/")[2], "base64url").toString();
+  assert.equal(JSON.parse(decoded).url, "self");
+  assert.doesNotMatch(decoded, /internal|test-token/);
+  const call = rpc("tools/call", { name: "search" });
+  await post(endpoint, rpc("tools/list"), bearer, hosted);
+  await post(endpoint, call, bearer, hosted);
+  await post("/firewall/self/strict/mcp", call, bearer, hosted);
+  assert.deepEqual(seen, ["tools/list", "tools/list", "tools/call", "tools/call"].map(
+    method => [hosted.UPSTREAM_URL, method, bearer.Authorization, "manual"],
+  ));
+  await post("/api/inspect", {}, {}, hosted);
+  assert.deepEqual(seen.at(-1), [hosted.UPSTREAM_URL, "tools/list", null, "manual"]);
+  for (const [path, data, headers, bindings] of [
+    ["/api/inspect", { url }, bearer, hosted],
+    ["/api/inspect", { url }, bearer, { FORWARD_AUTH: "true" }],
+    ["/firewall/cloudflare/strict/mcp", call, bearer, hosted],
+    [endpoint, call, {}, {}],
+    [endpoint, call, bearer, { ...hosted, FORWARD_AUTH: "false" }],
+    [endpoint, call, { Authorization: "Basic abc" }, hosted],
+    [endpoint, call, { Cookie: "private" }, hosted],
+    [endpoint, call, bearer, { ...hosted, UPSTREAM_URL: "http://internal.example" }],
+    [endpoint, call, bearer, { ...hosted, UPSTREAM_URL: "https://user:pass@example.com" }],
+    [endpoint, call, bearer, { ...hosted, MAX_UPSTREAM_BYTES: "-1" }],
+  ]) assert.ok((await post(path, data, headers, bindings)).error);
+  assert.equal(seen.length, 5);
+});
+
+test("mode metadata exposes limits but never the private URL", async () => {
+  const policy = async env => (await worker.fetch(new Request("https://unit.test/api/config"), env)).json();
+  assert.deepEqual(await policy({}), { self: false, forwardAuth: false, max: 49152 });
+  assert.deepEqual(await policy(hosted), { self: true, forwardAuth: true, max: 1048576 });
+  assert.deepEqual(await policy({ SELF_HOSTED: true, MAX_UPSTREAM_BYTES: 200000 }),
+    { self: true, forwardAuth: false, max: 200000 });
+});
+
 test("public MCP endpoints reject credentials before upstream fetch", async () => {
   globalThis.fetch = async (_, options) => {
     const { id, method } = JSON.parse(options.body);
