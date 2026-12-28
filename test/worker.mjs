@@ -51,6 +51,50 @@ test("projection keeps nested array fields and never restores excluded values", 
     true,
   );
 });
+test("projection preserves upstream failures and retry advice", () => {
+  const error = { isError: true, content: [{ type: "text", text: "Rate limited, retry in 60s" }] };
+  assert.deepEqual(project(error, ["rows.title"]), error);
+  const large = { ...error, structuredContent: { trace: "x".repeat(10000) } };
+  const preview = limitOutput(project(large, ["rows.title"]), 4096);
+  assert.equal(preview.isError, true);
+  assert.deepEqual(preview.content[0], error.content[0]);
+});
+
+test("compaction keeps empty results, nulls and domain fields", () => {
+  const fields = { rows: [], missing: null, metadata: {}, coordinates: [1, 2], style: "plain", inlineStyle: "bold", auditTimestamps: [42] };
+  const data = { ...fields, log: "x".repeat(9000) };
+  const preview = limitOutput({ structuredContent: data }, 4096);
+  const { log, ...kept } = JSON.parse(preview.content[0].text);
+  assert.deepEqual(kept, fields);
+  assert.ok(Buffer.byteLength(JSON.stringify(preview)) <= 4096);
+});
+
+test("image omissions are visible in compressed and projected previews", () => {
+  const image = { type: "image", data: "A".repeat(9000) };
+  const mixed = { content: [image, { type: "text", text: '{"rows":[]}' }] };
+  const projected = project({ ...mixed, structuredContent: { log: "x".repeat(9000) } }, ["log"]);
+  for (const result of [
+    limitOutput(mixed, 4096), limitOutput({ content: [image] }, 4096),
+    project(mixed, ["rows"]), limitOutput(projected, 4096),
+  ]) {
+    assert.match(result.content.at(-1).text, /non-text.*omitted/i);
+    assert.ok(Buffer.byteLength(JSON.stringify(result)) <= 4096);
+  }
+});
+
+test("large JSON and SSE results above 48 KiB reach the compactor", async () => {
+  const result = { content: [{ type: "text", text: "start " + "x".repeat(96000) + " end" }] };
+  const json = JSON.stringify({ jsonrpc: "2.0", id: 0, result });
+  for (const sse of [false, true]) {
+    globalThis.fetch = async () => sse
+      ? new Response("data: " + json + "\n\n", { headers: { "Content-Type": "text/event-stream" } })
+      : Response.json(JSON.parse(json));
+    const preview = (await post("/firewall/cloudflare/strict/mcp", rpc("tools/call", { name: "search" }))).result;
+    assert.match(preview.content[0].text, /^start .* end$/s);
+    assert.ok(Buffer.byteLength(JSON.stringify(preview)) <= 4096);
+  }
+});
+
 test("output limits preserve small calls and bound JSON, text and binary previews", async () => {
   const schemaTool = { ...tool, outputSchema: { type: "object" } };
   let result = { content: [{ type: "text", text: "ok" }] };
@@ -173,7 +217,8 @@ test("bounded output is deterministic and structured samples remain JSON", () =>
   const summary = JSON.parse(output.content[0].text).rows;
   assert.equal(summary.totalItems, 300);
   assert.equal(summary.sample[0].title, "Title 0");
-  assert.doesNotMatch(JSON.stringify(output), /a{100}|slimmer_read/);
+  assert.ok(summary.sample[0].style.startsWith("aaa"));
+  assert.doesNotMatch(JSON.stringify(output), /slimmer_read/);
   assert.match(
     output.content.at(-1).text,
     /^\[Output trimmed · .+\. Narrow the query for more detail\.\]$/,

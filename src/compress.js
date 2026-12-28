@@ -1,11 +1,6 @@
 import { bytes } from "../core.js";
 
-const noise = new Set([
-  "style",
-  "inlineStyle",
-  "coordinates",
-  "auditTimestamps",
-]);
+export const mediaNotice = { type: "text", text: "[Non-text content omitted]" };
 const omitted = (kind, count) => `[${kind}: ${count}]`;
 
 function clip(text, size) {
@@ -42,6 +37,7 @@ function shorten(value, stage, report, path = "$", depth = 0) {
   }
   const object = value !== null && typeof value === "object";
   if (object && depth >= [32, 32, 7, 4][stage]) {
+    if (!Object.keys(value).length) return value;
     report.mark(path);
     return Array.isArray(value) ? shape(value) : "[Nested object omitted]";
   }
@@ -75,27 +71,8 @@ function shorten(value, stage, report, path = "$", depth = 0) {
       report.mark(path);
       return { ...shape(value), sample: out };
     }
-    const child = value[key];
     const childPath = path.length < 96 ? path + "." + key.slice(0, 32) : path;
-    if (
-      noise.has(key) ||
-      child == null ||
-      (Array.isArray(child) && !child.length)
-    ) {
-      report.mark(childPath);
-      continue;
-    }
-    const next = shorten(child, stage, report, childPath, depth + 1);
-    if (
-      next &&
-      typeof next === "object" &&
-      !Array.isArray(next) &&
-      !Object.keys(next).length
-    ) {
-      report.mark(childPath);
-      continue;
-    }
-    out[key] = next;
+    out[key] = shorten(value[key], stage, report, childPath, depth + 1);
   }
   return out;
 }
@@ -148,15 +125,12 @@ export function limitOutput(result, limit, wireBytes = 0) {
   if ((!large || mightFit(result, limit)) && bytes(result) <= limit)
     return result;
   const blocks = Array.isArray(result.content) ? result.content : [];
-  const values =
-    result.structuredContent != null
-      ? [result.structuredContent]
-      : blocks
-          .slice(0, 16)
-          .filter(
-            (block) => block?.type === "text" && typeof block.text === "string",
-          )
-          .map((block) => unpack(block.text));
+  const notice = blocks.some(b => b?.type !== "text" || b === mediaNotice)
+    ? " " + mediaNotice.text : "";
+  const text = blocks.filter(b => b?.type === "text" && typeof b.text === "string" && b !== mediaNotice);
+  const values = result.structuredContent != null && !(result.isError && text.length)
+    ? [result.structuredContent]
+    : text.slice(0, 16).map(b => unpack(b.text));
   const response = {
     content: [],
     ...(result.isError === true ? { isError: true } : {}),
@@ -175,7 +149,7 @@ export function limitOutput(result, limit, wireBytes = 0) {
       return false;
     response.content.push({
       type: "text",
-      text: `[Output trimmed · ${[...paths].join(", ") || "$"}. Narrow the query for more detail.]`,
+      text: `[Output trimmed · ${[...paths].join(", ") || "$"}. Narrow the query for more detail.]` + notice,
     });
     return bytes(response) <= limit;
   }

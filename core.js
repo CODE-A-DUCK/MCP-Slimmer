@@ -1,7 +1,7 @@
 import { servers } from "./servers.js";
 export { servers };
 export const modes = ["Safe", "Compact", "Aggressive"];
-export const upstreamBodyLimit = 48 * 1024;
+export const upstreamBodyLimit = 256 * 1024;
 export const outputLimits = [0, 4, 16, 32];
 // Walk schema keywords only. A user property named "examples" is data.
 function clearExamples(schema) {

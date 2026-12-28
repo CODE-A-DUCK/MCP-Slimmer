@@ -1,7 +1,7 @@
-import { bytes } from "../core.js";
+import { mediaNotice } from "./compress.js";
 
 export function project(result, paths) {
-  if (!paths.length) return result;
+  if (!paths.length || result.isError === true) return result;
   const tree = Object.create(null);
   for (const path of paths) {
     let node = tree;
@@ -42,17 +42,12 @@ export function project(result, paths) {
       add(data);
     }
   }
-  if (!content.length)
-    return {
-      isError: true,
-      content: [
-        {
-          type: "text",
-          text: "No matching JSON fields. Check the endpoint field paths.",
-        },
-      ],
-    };
-  return { content, isError: result.isError === true };
+  const isError = !content.length;
+  if (isError)
+    content.push({ type: "text", text: "No matching JSON fields. Check the endpoint field paths." });
+  if (Array.isArray(result.content) && result.content.some(b => b?.type !== "text"))
+    content.push(mediaNotice);
+  return { content, isError };
 }
 
 export { limitOutput } from "./compress.js";
